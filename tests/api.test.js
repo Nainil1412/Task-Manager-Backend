@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import request from 'supertest';
-import { createApp } from '../app.js';
+import { createApp } from '../src/app.js';
 
 const endpoint = '/api/tasks';
 
@@ -218,7 +218,7 @@ test('description accepts 32767 characters after trimming and defaults to empty 
   const full = await api.post(endpoint).send({ name: 'Full', description: ` ${boundary} ` }).expect(201);
   assert.equal(full.body.description, boundary);
   for (const description of ['', ' \t\n ']) {
-    const empty = await api.post(endpoint).send({ name: 'Empty', description }).expect(201);
+    const empty = await api.post(endpoint).send({ name: 'Empty', description, allowDuplicate: true }).expect(201);
     assert.equal(empty.body.description, '');
   }
   const omitted = await api.post(endpoint).send({ name: 'Omitted' }).expect(201);
@@ -316,4 +316,222 @@ test('description length errors contain no numeric limits', async () => {
     assert.equal(response.body.error, 'Description is too long. Please shorten it.');
     assert.doesNotMatch(response.body.error, /\d/);
   }
+});
+
+
+test('cursor pagination visits over 1000 tasks in pages of 15 with no duplicates', async () => {
+  const api = request(createApp({ rateLimitEnabled: false }));
+  const created = [];
+  for (let index = 0; index < 1003; index += 1) {
+    const task = await api.post(endpoint).send({
+      name: `Task ${index}`, status: index % 2 ? 'Completed' : 'Pending',
+    }).expect(201);
+    created.push(task.body);
+  }
+  const seen = [];
+  let cursor;
+  do {
+    const query = { limit: '15', ...(cursor ? { cursor } : {}) };
+    const response = await api.get(endpoint).query(query).expect(200);
+    assert.equal(response.body.total, 1003);
+    assert.deepEqual(response.body.counts, { All: 1003, Pending: 502, Completed: 501 });
+    assert.equal(response.body.tasks.length, response.body.hasMore ? 15 : 13);
+    seen.push(...response.body.tasks.map((task) => task.id));
+    cursor = response.body.nextCursor;
+    assert.equal(response.body.hasMore, cursor !== null);
+  } while (cursor);
+  assert.equal(new Set(seen).size, 1003);
+  assert.deepEqual(seen, created.reverse().map((task) => task.id));
+});
+
+test('cursor pages remain stable when a newer task is inserted and cursor task is deleted', async () => {
+  const api = request(createApp({ rateLimitEnabled: false }));
+  const created = [];
+  for (let index = 0; index < 35; index += 1) {
+    created.push((await api.post(endpoint).send({ name: `Task ${index}` }).expect(201)).body);
+  }
+  const first = (await api.get(endpoint).query({ limit: 15 }).expect(200)).body;
+  await api.post(endpoint).send({ name: 'Newer insertion' }).expect(201);
+  await api.delete(`${endpoint}/${first.tasks.at(-1).id}`).expect(204);
+  const second = (await api.get(endpoint).query({ limit: 15, cursor: first.nextCursor }).expect(200)).body;
+  assert.deepEqual(second.tasks.map((task) => task.id), created.slice(5, 20).reverse().map((task) => task.id));
+  assert.equal(second.total, 35);
+  assert.equal(second.hasMore, true);
+  const third = (await api.get(endpoint).query({ limit: 15, cursor: second.nextCursor }).expect(200)).body;
+  assert.deepEqual(third.tasks.map((task) => task.id), created.slice(0, 5).reverse().map((task) => task.id));
+  assert.equal(third.nextCursor, null);
+});
+
+test('pagination filters before slicing, returns counts, and defaults to 15 rows', async () => {
+  const api = request(createApp({ rateLimitEnabled: false }));
+  for (let index = 0; index < 40; index += 1) {
+    await api.post(endpoint).send({ name: `Task ${index}`, status: index % 2 ? 'Pending' : 'Completed' }).expect(201);
+  }
+  const first = (await api.get('/tasks').query({ status: 'Completed' }).expect(200)).body;
+  assert.equal(first.tasks.length, 15);
+  assert.ok(first.tasks.every((task) => task.status === 'Completed'));
+  assert.equal(first.total, 20);
+  assert.deepEqual(first.counts, { All: 40, Pending: 20, Completed: 20 });
+  const second = (await api.get('/tasks').query({ status: 'Completed', cursor: first.nextCursor }).expect(200)).body;
+  assert.equal(second.tasks.length, 5);
+  assert.equal(second.hasMore, false);
+  assert.equal(second.nextCursor, null);
+  assert.ok(second.tasks.every((task) => task.status === 'Completed'));
+  assert.equal((await api.get(endpoint).expect(200)).body.length, 40);
+});
+
+for (const query of [
+  'limit=0', 'limit=51', 'limit=-1', 'limit=1.5', 'limit=abc', 'limit=',
+  'limit=1&limit=2', 'limit[]=15', 'limit=9007199254740992',
+  'cursor=0', 'cursor=-1', 'cursor=1.5', 'cursor=', 'cursor=1&cursor=2',
+  'cursor=9007199254740992', 'cursor=Infinity', 'cursor[]=1',
+  'status=unknown', 'status=', 'status=All&status=Pending', 'status[]=All',
+  'unknown=1',
+]) {
+  test(`pagination rejects invalid query ${query}`, async () => {
+    const response = await request(createApp()).get(`${endpoint}?${query}`).expect(400);
+    assert.equal(typeof response.body.error, 'string');
+  });
+}
+
+test('paginated summaries exclude rich markup and bound text while details retain full description', async () => {
+  const api = request(createApp());
+  const plain = 'a'.repeat(1000);
+  const created = (await api.post(endpoint).send({ name: 'Full', description: plain, descriptionHtml: `<p>${plain}</p>` }).expect(201)).body;
+  const fallback = (await api.post(endpoint).send({ name: 'HTML only', descriptionHtml: '<p>Read &amp; <strong>review</strong></p>' }).expect(201)).body;
+  const empty = (await api.post(endpoint).send({ name: 'Empty' }).expect(201)).body;
+  const page = (await api.get(endpoint).query({ limit: 50 }).expect(200)).body;
+  assert.deepEqual(page.tasks.map((task) => task.id), [empty.id, fallback.id, created.id]);
+  assert.equal(page.tasks[0].hasDescription, false);
+  assert.equal(page.tasks[1].description, 'Read & review');
+  assert.equal(page.tasks[1].hasDescription, true);
+  assert.equal(page.tasks[2].description, plain.slice(0, 220));
+  for (const summary of page.tasks) assert.equal(Object.hasOwn(summary, 'descriptionHtml'), false);
+  assert.deepEqual((await api.get(`${endpoint}/${created.id}`).expect(200)).body, created);
+  assert.deepEqual((await api.get(`/tasks/${fallback.id}`).expect(200)).body, fallback);
+  await api.get(`${endpoint}/not-found`).expect(404);
+  await api.delete(`${endpoint}/${created.id}`).expect(204);
+  await api.get(`${endpoint}/${created.id}`).expect(404);
+});
+
+test('empty and exhausted pages have consistent pagination metadata', async () => {
+  const api = request(createApp());
+  assert.deepEqual((await api.get(endpoint).query({ limit: 15 }).expect(200)).body, {
+    tasks: [], nextCursor: null, hasMore: false, total: 0,
+    counts: { All: 0, Pending: 0, Completed: 0 },
+  });
+  const task = (await api.post(endpoint).send({ name: 'Completed', status: 'Completed' }).expect(201)).body;
+  const emptyFilter = (await api.get(endpoint).query({ status: 'Pending' }).expect(200)).body;
+  assert.equal(emptyFilter.total, 0);
+  assert.deepEqual(emptyFilter.tasks, []);
+  assert.deepEqual(emptyFilter.counts, { All: 1, Pending: 0, Completed: 1 });
+  const exhausted = (await api.get(endpoint).query({ cursor: 1 }).expect(200)).body;
+  assert.deepEqual(exhausted.tasks, []);
+  assert.equal(exhausted.total, 1);
+  assert.equal(exhausted.hasMore, false);
+  assert.equal(exhausted.nextCursor, null);
+  await api.put(`${endpoint}/${task.id}`).send({ status: 'Pending' }).expect(200);
+  assert.deepEqual((await api.get(endpoint).query({ limit: 15 }).expect(200)).body.counts, { All: 1, Pending: 1, Completed: 0 });
+});
+
+
+for (const title of ['  REVIEW   Submission ', 'review\tsubmission', 'ＲＥＶＩＥＷ Submission']) {
+  test(`duplicate titles are normalized and rejected: ${JSON.stringify(title)}`, async () => {
+    const api = request(createApp());
+    const original = (await api.post(endpoint).send({ name: 'Review Submission' }).expect(201)).body;
+    const response = await api.post(endpoint).send({ name: title }).expect(409);
+    assert.deepEqual(response.body, { error: 'A task with this title already exists.', code: 'DUPLICATE_TITLE' });
+    assert.deepEqual((await api.get(endpoint).expect(200)).body, [original]);
+  });
+}
+
+test('duplicate detection searches tasks beyond the first page and all status filters', async () => {
+  const api = request(createApp({ rateLimitEnabled: false }));
+  const original = (await api.post(endpoint).send({ name: 'Older task', status: 'Completed' }).expect(201)).body;
+  for (let index = 0; index < 20; index += 1) {
+    await api.post(endpoint).send({ name: `New task ${index}` }).expect(201);
+  }
+  const firstPage = (await api.get(endpoint).query({ status: 'Pending' }).expect(200)).body;
+  assert.ok(!firstPage.tasks.some((task) => task.id === original.id));
+  await api.post(endpoint).send({ name: 'OLDER TASK', status: 'Pending' }).expect(409);
+  assert.equal((await api.get(endpoint).expect(200)).body.length, 21);
+});
+
+test('explicit duplicate confirmation creates a separate task without storing the confirmation flag', async () => {
+  const api = request(createApp());
+  const first = (await api.post(endpoint).send({ name: 'Confirmed' }).expect(201)).body;
+  await api.post(endpoint).send({ name: 'confirmed', allowDuplicate: false }).expect(409);
+  const second = (await api.post(endpoint).send({ name: 'confirmed', allowDuplicate: true }).expect(201)).body;
+  assert.notEqual(second.id, first.id);
+  assert.equal(Object.hasOwn(second, 'allowDuplicate'), false);
+  assert.deepEqual((await api.get(endpoint).expect(200)).body, [first, second]);
+  await api.delete(`${endpoint}/${first.id}`).expect(204);
+  await api.post(endpoint).send({ name: 'Confirmed' }).expect(409);
+  await api.delete(`${endpoint}/${second.id}`).expect(204);
+  await api.post(endpoint).send({ name: 'Confirmed' }).expect(201);
+});
+
+for (const allowDuplicate of [null, 0, 1, 'true', 'false', [], {}]) {
+  test(`duplicate confirmation must be an actual boolean: ${JSON.stringify(allowDuplicate)}`, async () => {
+    const api = request(createApp());
+    await api.post(endpoint).send({ name: 'Task', allowDuplicate }).expect(400);
+    assert.deepEqual((await api.get(endpoint).expect(200)).body, []);
+  });
+}
+
+
+test('search spans the complete collection before pagination, with query-specific status counts', async () => {
+  const api = request(createApp({ rateLimitEnabled: false }));
+  for (let index = 0; index < 35; index += 1) {
+    await api.post(endpoint).send({
+      name: `Searchable ${index}`, description: index < 20 ? 'Needle match' : 'Other text',
+      status: index % 2 ? 'Completed' : 'Pending',
+    }).expect(201);
+  }
+  const first = (await api.get(endpoint).query({ q: '  NEEDLE  ', limit: 15 }).expect(200)).body;
+  assert.equal(first.tasks.length, 15);
+  assert.equal(first.total, 20);
+  assert.deepEqual(first.counts, { All: 20, Pending: 10, Completed: 10 });
+  assert.equal(first.tasks[0].name, 'Searchable 19');
+  const second = (await api.get(endpoint).query({ q: 'needle', cursor: first.nextCursor }).expect(200)).body;
+  assert.equal(second.tasks.length, 5);
+  assert.equal(second.hasMore, false);
+  assert.equal(new Set([...first.tasks, ...second.tasks].map((task) => task.id)).size, 20);
+  const completed = (await api.get(endpoint).query({ q: 'needle', status: 'Completed' }).expect(200)).body;
+  assert.equal(completed.total, 10);
+  assert.equal(completed.tasks.length, 10);
+  assert.ok(completed.tasks.every((task) => task.status === 'Completed'));
+  assert.deepEqual(completed.counts, first.counts);
+});
+
+test('search reads full descriptions and rich-only visible text beyond previews with Unicode normalization', async () => {
+  const api = request(createApp());
+  const plain = (await api.post(endpoint).send({ name: 'Plain task', description: `${'x'.repeat(500)} hiddenplain` }).expect(201)).body;
+  const rich = (await api.post(endpoint).send({ name: 'Rich task', descriptionHtml: `<p>${'y'.repeat(500)} ｈｉｄｄｅｎｒｉｃｈ &amp; visible</p>` }).expect(201)).body;
+  assert.equal((await api.get(endpoint).query({ q: 'HIDDENPLAIN' }).expect(200)).body.tasks[0].id, plain.id);
+  const found = (await api.get(endpoint).query({ q: 'hiddenrich & visible' }).expect(200)).body;
+  assert.equal(found.tasks[0].id, rich.id);
+  assert.equal(found.tasks[0].description.includes('hiddenrich'), false);
+  assert.equal(Object.hasOwn(found.tasks[0], 'descriptionHtml'), false);
+  assert.equal((await api.get(endpoint).query({ q: 'RICH TASK' }).expect(200)).body.total, 1);
+  assert.equal((await api.get(endpoint).query({ q: '  ' }).expect(200)).body.total, 2);
+  assert.equal((await api.get(endpoint).query({ q: 'missing query' }).expect(200)).body.total, 0);
+  await api.post(endpoint).send({ name: 'Plain task' }).expect(409);
+});
+
+for (const query of ['q=a&q=b', 'q[]=a', `q=${'a'.repeat(201)}`]) {
+  test(`search rejects invalid query ${query.slice(0, 40)}`, async () => {
+    await request(createApp()).get(`${endpoint}?${query}`).expect(400);
+  });
+}
+
+test('search accepts the maximum length and drops deleted tasks from matches', async () => {
+  const api = request(createApp());
+  const term = 'a'.repeat(200);
+  const created = (await api.post(endpoint).send({ name: term }).expect(201)).body;
+  assert.equal((await api.get(endpoint).query({ q: term }).expect(200)).body.total, 1);
+  await api.delete(`${endpoint}/${created.id}`).expect(204);
+  const empty = (await api.get(endpoint).query({ q: term }).expect(200)).body;
+  assert.equal(empty.total, 0);
+  assert.deepEqual(empty.counts, { All: 0, Pending: 0, Completed: 0 });
 });

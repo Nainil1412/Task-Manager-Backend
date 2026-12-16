@@ -61,12 +61,29 @@ Both `/tasks` and `/api/tasks` expose the same collection. Send `Content-Type: a
 
 | Method | Endpoint | Request body | Success response |
 | --- | --- | --- | --- |
-| GET | `/tasks` | None | `200`, array of tasks |
+| GET | `/tasks` | None | `200`, full array without query parameters; paginated summaries with query parameters |
+| GET | `/tasks/:id` | None | `200`, full task or `404` if missing |
 | POST | `/tasks` | `{"name":"Review submission","description":"Check all required features","status":"Pending"}` | `201`, created task |
 | PUT | `/tasks/:id` | `{"status":"Completed"}` | `200`, updated task |
 | DELETE | `/tasks/:id` | None | `204`, empty body |
 
-Task shape:
+For paginated lists, request `GET /api/tasks?limit=15&status=All`. Query parameters are `limit` (integer 1–50, default 15), `status` (`All`, `Pending`, or `Completed`, default `All`), optional `cursor` (a positive safe integer string returned by the preceding page), and optional `q` (trimmed search text up to 200 characters). Unknown, repeated, array, or invalid parameters return `400`.
+
+Any query parameter selects paginated mode. With no query parameters, GET preserves the original full-array response. Paginated results are newest first. Pass `nextCursor` back as `cursor` to load older tasks; never increment or derive a cursor from an array index. Cursors use monotonically increasing internal sequence numbers, so insertions and deletion of a cursor task do not shift existing pages. Status filtering happens before page slicing. A status change can move a task between filters, so refresh the first page after mutations.
+
+```json
+{
+  "tasks": [{ "id": "uuid", "name": "Review submission", "status": "Pending", "description": "Short plain text preview", "hasDescription": true }],
+  "nextCursor": "42",
+  "hasMore": true,
+  "total": 1000,
+  "counts": { "All": 1000, "Pending": 700, "Completed": 300 }
+}
+```
+
+`q` searches the full title, plain description, and sanitized rich visible text across all stored tasks, including text beyond the preview. Search ignores case, normalizes Unicode with NFKC, and collapses whitespace. Empty search text matches all tasks. Search runs before status filtering and pagination. `total` counts all search matches with the selected status, independently of the cursor. `counts` reports search matches across all statuses. Keep `q` and `status` unchanged while following a cursor; start from the first page when either changes. The final page returns `hasMore: false` and `nextCursor: null`. Summaries include only the ID, title (`name`), status, a plain-text preview capped at 220 characters, and `hasDescription`; rich HTML is omitted. If plain text is empty, the preview is derived from sanitized rich HTML. Request `GET /api/tasks/:id` for the complete descriptions when opening a task. Both route prefixes support list pagination and detail reads.
+
+Task shape for detail and mutation responses:
 
 ```json
 {
@@ -78,7 +95,9 @@ Task shape:
 }
 ```
 
-The `name` field is the task title and must contain 1–200 characters after trimming surrounding whitespace. The optional `description` must be a string of at most 32,767 characters after trimming; omitted or whitespace-only descriptions become an empty string. POST accepts only `name`, optional `description`, optional `descriptionHtml`, and optional `status`; omitted status defaults to `Pending`. PUT accepts only `status` and preserves the title and both description fields. Clients cannot supply their own IDs or edit task titles or descriptions. Task filtering is handled by the React frontend.
+The `name` field is the task title and must contain 1–200 characters after trimming surrounding whitespace. The optional `description` must be a string of at most 32,767 characters after trimming; omitted or whitespace-only descriptions become an empty string. POST accepts only `name`, optional `description`, optional `descriptionHtml`, optional `status`, and optional boolean `allowDuplicate`; omitted status defaults to `Pending`. PUT accepts only `status` and preserves the title and both description fields. Clients cannot supply their own IDs or edit task titles or descriptions. The paginated API supports filtering by status.
+
+By default, duplicate titles are rejected across the complete collection, including tasks outside the current page or status filter. Matching normalizes Unicode with NFKC, trims and collapses whitespace, and ignores case. A conflict returns `409` with `{"error":"A task with this title already exists.","code":"DUPLICATE_TITLE"}`. After explicit user confirmation, retry the original POST with `allowDuplicate: true` to create a separate task. This boolean defaults to false and is never stored on the task.
 
 Rich text is optional and independent of the plain `description` field. Send plain text in `description` for accessible previews and rich markup in `descriptionHtml` for formatted display. The raw `descriptionHtml` string is limited to 262,144 characters and defaults to an empty string. The server sanitizes it before storage: only paragraphs, line breaks, bold, italic, underline, strikethrough, and ordered/unordered lists are retained (`p`, `br`, `strong`, `em`, `u`, `s`, `ul`, `ol`, `li`). Browser editor tags `b`, `i`, `strike`, and `div` normalize to those allowed tags. No HTML attributes, links, images, event handlers, or styles are allowed; script and style contents are removed. Plain `description` and the decoded visible text of sanitized rich HTML are each limited to 32,767 characters. Markup and HTML entity encoding do not count as visible text. Validation messages do not display numeric description limits.
 
@@ -108,7 +127,7 @@ npm test
 npm audit
 ```
 
-The Node.js test runner and Supertest cover the task lifecycle, both route prefixes, title and description validation boundaries, description preservation, rich HTML formatting and XSS sanitization, invalid updates, missing tasks, malformed requests, request size limits, literal HTML-like names, security headers, cache controls, rate limiting, and independent stores. Tests use temporary local HTTP listeners, so the environment must permit loopback networking. CI runs installation, tests, and dependency auditing on Node.js 22.
+The Node.js test runner and Supertest cover the task lifecycle, both route prefixes, title and description validation boundaries, description preservation, rich HTML formatting and XSS sanitization, invalid updates, missing tasks, malformed requests, request size limits, literal HTML-like names, security headers, cache controls, rate limiting, independent stores, and cursor pagination over more than 1,000 tasks including filtering, compact summaries, insertion/deletion stability, and detail reads. Tests use temporary local HTTP listeners, so the environment must permit loopback networking. CI runs installation, tests, and dependency auditing on Node.js 22.
 
 ## Security and scope
 
@@ -119,8 +138,14 @@ This is a local practical-test app with one shared in-memory task collection. It
 ## Project structure
 
 ```text
-app.js                  Express app factory, task store, validation, and routes
-index.js                Server startup and graceful shutdown
-tests/api.test.js       Backend integration and security regression tests
-.github/workflows/ci.yml Node.js CI checks
+src/
+  app.js                         Express app factory and security middleware
+  server.js                      Startup and graceful shutdown
+  routes/taskRoutes.js           API route registration and content-type checks
+  controllers/taskController.js  HTTP request and response handling
+  services/taskService.js        In-memory store, pagination, and task operations
+  validators/taskValidation.js   Input validation and rich text sanitization
+  middleware/errorHandler.js     Safe centralized error responses
+tests/api.test.js                Integration and security regression tests
+.github/workflows/ci.yml         Node.js CI checks
 ```
