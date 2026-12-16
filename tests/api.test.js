@@ -14,6 +14,7 @@ test('tasks support the complete add, read, toggle, and delete lifecycle', async
   const task = created.body;
   assert.equal(task.name, 'Submit practical test');
   assert.equal(task.status, 'Pending');
+  assert.equal(task.description, '');
   assert.equal(typeof task.id, 'string');
   assert.ok(task.id.length > 0);
 
@@ -180,4 +181,53 @@ test('invalid URL encoding returns 400 instead of an internal server error', asy
     assert.doesNotMatch(JSON.stringify(response.body), /URIError|node_modules|decodeURIComponent/);
     await api.delete(`${endpoint}/${id}`).expect(400);
   }
+});
+
+
+test('descriptions are trimmed, returned by both routes, and preserved during status changes', async () => {
+  const api = request(createApp());
+  const description = 'First line\nSecond line <script>alert(1)</script>';
+  const created = await api.post('/tasks').send({
+    name: 'Task title', description: `  ${description}  `,
+  }).expect(201);
+  assert.equal(created.body.description, description);
+  assert.equal(created.body.name, 'Task title');
+  assert.deepEqual((await api.get(endpoint).expect(200)).body, [created.body]);
+  const updated = await api.put(`${endpoint}/${created.body.id}`)
+    .send({ status: 'Completed' }).expect(200);
+  assert.deepEqual(updated.body, { ...created.body, status: 'Completed' });
+  assert.deepEqual((await api.get('/tasks').expect(200)).body, [updated.body]);
+});
+
+for (const [label, description] of [
+  ['null', null], ['number', 42], ['boolean', true],
+  ['array', ['text']], ['object', { text: 'Invalid' }],
+  ['over 2000 characters', 'a'.repeat(2001)],
+]) {
+  test(`invalid description (${label}) does not create a task`, async () => {
+    const api = request(createApp());
+    await api.post(endpoint).send({ name: 'Task', description }).expect(400);
+    assert.deepEqual((await api.get(endpoint).expect(200)).body, []);
+  });
+}
+
+test('description accepts 2000 characters after trimming and defaults to empty text', async () => {
+  const api = request(createApp());
+  const boundary = 'a'.repeat(2000);
+  const full = await api.post(endpoint).send({ name: 'Full', description: ` ${boundary} ` }).expect(201);
+  assert.equal(full.body.description, boundary);
+  for (const description of ['', ' \t\n ']) {
+    const empty = await api.post(endpoint).send({ name: 'Empty', description }).expect(201);
+    assert.equal(empty.body.description, '');
+  }
+  const omitted = await api.post(endpoint).send({ name: 'Omitted' }).expect(201);
+  assert.equal(omitted.body.description, '');
+});
+
+test('status updates cannot replace a task description', async () => {
+  const api = request(createApp());
+  const created = await api.post(endpoint).send({ name: 'Task', description: 'Keep this' }).expect(201);
+  await api.put(`${endpoint}/${created.body.id}`)
+    .send({ status: 'Completed', description: 'Replace this' }).expect(400);
+  assert.deepEqual((await api.get(endpoint).expect(200)).body, [created.body]);
 });

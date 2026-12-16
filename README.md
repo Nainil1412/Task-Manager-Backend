@@ -62,7 +62,7 @@ Both `/tasks` and `/api/tasks` expose the same collection. Send `Content-Type: a
 | Method | Endpoint | Request body | Success response |
 | --- | --- | --- | --- |
 | GET | `/tasks` | None | `200`, array of tasks |
-| POST | `/tasks` | `{"name":"Review submission","status":"Pending"}` | `201`, created task |
+| POST | `/tasks` | `{"name":"Review submission","description":"Check all required features","status":"Pending"}` | `201`, created task |
 | PUT | `/tasks/:id` | `{"status":"Completed"}` | `200`, updated task |
 | DELETE | `/tasks/:id` | None | `204`, empty body |
 
@@ -72,11 +72,12 @@ Task shape:
 {
   "id": "server-generated-uuid",
   "name": "Review submission",
+  "description": "Check all required features",
   "status": "Pending"
 }
 ```
 
-A task name must be a string containing 1–200 characters after trimming surrounding whitespace. POST accepts only `name` and optional `status`; omitted status defaults to `Pending`. PUT accepts only `status`. Clients cannot supply their own IDs or edit task names. Task filtering is handled by the React frontend.
+The `name` field is the task title and must contain 1–200 characters after trimming surrounding whitespace. The optional `description` must be a string of at most 2000 characters after trimming; omitted or whitespace-only descriptions become an empty string. POST accepts only `name`, optional `description`, and optional `status`; omitted status defaults to `Pending`. PUT accepts only `status` and preserves the title and description. Clients cannot supply their own IDs or edit task titles or descriptions. Task filtering is handled by the React frontend.
 
 Examples:
 
@@ -85,7 +86,7 @@ curl http://127.0.0.1:3001/tasks
 
 curl -X POST http://127.0.0.1:3001/tasks \
   -H 'Content-Type: application/json' \
-  -d '{"name":"Review submission","status":"Pending"}'
+  -d '{"name":"Review submission","description":"Check all required features","status":"Pending"}'
 
 # Replace TASK_ID with the id returned by POST.
 curl -X PUT http://127.0.0.1:3001/tasks/TASK_ID \
@@ -104,7 +105,7 @@ npm test
 npm audit
 ```
 
-The Node.js test runner and Supertest cover the task lifecycle, both route prefixes, validation boundaries, invalid updates, missing tasks, malformed requests, request size limits, literal HTML-like names, security headers, cache controls, rate limiting, and independent stores. Tests use temporary local HTTP listeners, so the environment must permit loopback networking. CI runs installation, tests, and dependency auditing on Node.js 22.
+The Node.js test runner and Supertest cover the task lifecycle, both route prefixes, title and description validation boundaries, description preservation, invalid updates, missing tasks, malformed requests, request size limits, literal HTML-like names, security headers, cache controls, rate limiting, and independent stores. Tests use temporary local HTTP listeners, so the environment must permit loopback networking. CI runs installation, tests, and dependency auditing on Node.js 22.
 
 ## Security and scope
 

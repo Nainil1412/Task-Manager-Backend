@@ -44,17 +44,21 @@ export function createApp({ rateLimitEnabled = true } = {}) {
 
   router.post('/', (req, res) => {
     const body = req.body;
-    if (!isRecord(body) || Object.keys(body).some((key) => !['name', 'status'].includes(key))) {
-      return res.status(400).json({ error: 'Provide only a task name and an optional status.' });
+    if (!isRecord(body) || Object.keys(body).some((key) => !['name', 'description', 'status'].includes(key))) {
+      return res.status(400).json({ error: 'Provide only a task name, optional description, and optional status.' });
     }
     if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 200) {
       return res.status(400).json({ error: 'Task name must contain 1 to 200 characters.' });
+    }
+    const description = body.description === undefined ? '' : body.description;
+    if (typeof description !== 'string' || description.trim().length > 2000) {
+      return res.status(400).json({ error: 'Task description must be a string of at most 2000 characters.' });
     }
     const status = body.status === undefined ? 'Pending' : body.status;
     if (!VALID_STATUSES.has(status)) {
       return res.status(400).json({ error: 'Status must be Pending or Completed.' });
     }
-    const task = { id: randomUUID(), name: body.name.trim(), status };
+    const task = { id: randomUUID(), name: body.name.trim(), description: description.trim(), status };
     tasks.push(task);
     return res.status(201).json(task);
   });
