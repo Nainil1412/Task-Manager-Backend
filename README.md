@@ -73,11 +73,14 @@ Task shape:
   "id": "server-generated-uuid",
   "name": "Review submission",
   "description": "Check all required features",
+  "descriptionHtml": "<p>Check all <strong>required</strong> features</p>",
   "status": "Pending"
 }
 ```
 
-The `name` field is the task title and must contain 1–200 characters after trimming surrounding whitespace. The optional `description` must be a string of at most 2000 characters after trimming; omitted or whitespace-only descriptions become an empty string. POST accepts only `name`, optional `description`, and optional `status`; omitted status defaults to `Pending`. PUT accepts only `status` and preserves the title and description. Clients cannot supply their own IDs or edit task titles or descriptions. Task filtering is handled by the React frontend.
+The `name` field is the task title and must contain 1–200 characters after trimming surrounding whitespace. The optional `description` must be a string of at most 32,767 characters after trimming; omitted or whitespace-only descriptions become an empty string. POST accepts only `name`, optional `description`, optional `descriptionHtml`, and optional `status`; omitted status defaults to `Pending`. PUT accepts only `status` and preserves the title and both description fields. Clients cannot supply their own IDs or edit task titles or descriptions. Task filtering is handled by the React frontend.
+
+Rich text is optional and independent of the plain `description` field. Send plain text in `description` for accessible previews and rich markup in `descriptionHtml` for formatted display. The raw `descriptionHtml` string is limited to 262,144 characters and defaults to an empty string. The server sanitizes it before storage: only paragraphs, line breaks, bold, italic, underline, strikethrough, and ordered/unordered lists are retained (`p`, `br`, `strong`, `em`, `u`, `s`, `ul`, `ol`, `li`). Browser editor tags `b`, `i`, `strike`, and `div` normalize to those allowed tags. No HTML attributes, links, images, event handlers, or styles are allowed; script and style contents are removed. Plain `description` and the decoded visible text of sanitized rich HTML are each limited to 32,767 characters. Markup and HTML entity encoding do not count as visible text. Validation messages do not display numeric description limits.
 
 Examples:
 
@@ -96,7 +99,7 @@ curl -X PUT http://127.0.0.1:3001/tasks/TASK_ID \
 curl -X DELETE http://127.0.0.1:3001/tasks/TASK_ID
 ```
 
-Errors return JSON such as `{"error":"Task not found."}`. Invalid input or malformed JSON returns `400`; nonexistent tasks or routes return `404`; bodies over 16 KB return `413`; unsupported content types return `415`; excessive requests return `429`.
+Errors return JSON such as `{"error":"Task not found."}`. Invalid input or malformed JSON returns `400`; nonexistent tasks or routes return `404`; bodies over 2 MB return `413`; unsupported content types return `415`; excessive requests return `429`.
 
 ## Tests
 
@@ -105,7 +108,7 @@ npm test
 npm audit
 ```
 
-The Node.js test runner and Supertest cover the task lifecycle, both route prefixes, title and description validation boundaries, description preservation, invalid updates, missing tasks, malformed requests, request size limits, literal HTML-like names, security headers, cache controls, rate limiting, and independent stores. Tests use temporary local HTTP listeners, so the environment must permit loopback networking. CI runs installation, tests, and dependency auditing on Node.js 22.
+The Node.js test runner and Supertest cover the task lifecycle, both route prefixes, title and description validation boundaries, description preservation, rich HTML formatting and XSS sanitization, invalid updates, missing tasks, malformed requests, request size limits, literal HTML-like names, security headers, cache controls, rate limiting, and independent stores. Tests use temporary local HTTP listeners, so the environment must permit loopback networking. CI runs installation, tests, and dependency auditing on Node.js 22.
 
 ## Security and scope
 

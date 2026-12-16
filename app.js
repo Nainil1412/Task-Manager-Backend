@@ -1,5 +1,7 @@
 import express from 'express';
 import helmet from 'helmet';
+import sanitizeHtml from 'sanitize-html';
+import { decodeHTML } from 'entities';
 import { rateLimit } from 'express-rate-limit';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -29,7 +31,7 @@ export function createApp({ rateLimitEnabled = true } = {}) {
       message: { error: 'Too many requests. Please try again in a minute.' },
     }));
   }
-  app.use(express.json({ limit: '16kb', strict: true }));
+  app.use(express.json({ limit: '2mb', strict: true }));
 
   const router = express.Router();
   router.use((req, res, next) => {
@@ -44,21 +46,46 @@ export function createApp({ rateLimitEnabled = true } = {}) {
 
   router.post('/', (req, res) => {
     const body = req.body;
-    if (!isRecord(body) || Object.keys(body).some((key) => !['name', 'description', 'status'].includes(key))) {
-      return res.status(400).json({ error: 'Provide only a task name, optional description, and optional status.' });
+    if (!isRecord(body) || Object.keys(body).some((key) => !['name', 'description', 'descriptionHtml', 'status'].includes(key))) {
+      return res.status(400).json({ error: 'Provide only a task name, optional description, optional descriptionHtml, and optional status.' });
     }
     if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 200) {
       return res.status(400).json({ error: 'Task name must contain 1 to 200 characters.' });
     }
     const description = body.description === undefined ? '' : body.description;
-    if (typeof description !== 'string' || description.trim().length > 2000) {
-      return res.status(400).json({ error: 'Task description must be a string of at most 2000 characters.' });
+    if (typeof description !== 'string') {
+      return res.status(400).json({ error: 'Description must be text.' });
+    }
+    if (description.trim().length > 32767) {
+      return res.status(400).json({ error: 'Description is too long. Please shorten it.' });
+    }
+    const rawHtml = body.descriptionHtml === undefined ? '' : body.descriptionHtml;
+    if (typeof rawHtml !== 'string') {
+      return res.status(400).json({ error: 'Rich description must be text.' });
+    }
+    if (rawHtml.length > 262144) {
+      return res.status(400).json({ error: 'Description is too long. Please shorten it.' });
+    }
+    // Rich text is untrusted input. Store only a minimal formatting allowlist;
+    // links, embedded resources, event handlers, styles, and scripts cannot survive.
+    const descriptionHtml = sanitizeHtml(rawHtml, {
+      allowedTags: ['p', 'br', 'strong', 'em', 'u', 's', 'ul', 'ol', 'li'],
+      allowedAttributes: {},
+      disallowedTagsMode: 'discard',
+      transformTags: { b: 'strong', i: 'em', strike: 's', div: 'p' },
+      nonTextTags: ['script', 'style', 'textarea', 'option', 'noscript'],
+    }).trim();
+    const richText = decodeHTML(sanitizeHtml(descriptionHtml, {
+      allowedTags: [], allowedAttributes: {},
+    })).trim();
+    if (richText.length > 32767) {
+      return res.status(400).json({ error: 'Description is too long. Please shorten it.' });
     }
     const status = body.status === undefined ? 'Pending' : body.status;
     if (!VALID_STATUSES.has(status)) {
       return res.status(400).json({ error: 'Status must be Pending or Completed.' });
     }
-    const task = { id: randomUUID(), name: body.name.trim(), description: description.trim(), status };
+    const task = { id: randomUUID(), name: body.name.trim(), description: description.trim(), descriptionHtml, status };
     tasks.push(task);
     return res.status(201).json(task);
   });

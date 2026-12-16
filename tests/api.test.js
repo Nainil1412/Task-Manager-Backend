@@ -15,6 +15,7 @@ test('tasks support the complete add, read, toggle, and delete lifecycle', async
   assert.equal(task.name, 'Submit practical test');
   assert.equal(task.status, 'Pending');
   assert.equal(task.description, '');
+  assert.equal(task.descriptionHtml, '');
   assert.equal(typeof task.id, 'string');
   assert.ok(task.id.length > 0);
 
@@ -97,7 +98,7 @@ test('malformed JSON returns a safe error and the server remains usable', async 
 
 test('oversized JSON bodies are rejected without creating a task', async () => {
   const api = request(createApp());
-  await api.post(endpoint).send({ name: 'a'.repeat(20 * 1024) }).expect(413);
+  await api.post(endpoint).send({ name: 'a'.repeat(3 * 1024 * 1024) }).expect(413);
   assert.deepEqual((await api.get(endpoint).expect(200)).body, []);
 });
 
@@ -202,7 +203,7 @@ test('descriptions are trimmed, returned by both routes, and preserved during st
 for (const [label, description] of [
   ['null', null], ['number', 42], ['boolean', true],
   ['array', ['text']], ['object', { text: 'Invalid' }],
-  ['over 2000 characters', 'a'.repeat(2001)],
+  ['over 32767 characters', 'a'.repeat(32768)],
 ]) {
   test(`invalid description (${label}) does not create a task`, async () => {
     const api = request(createApp());
@@ -211,9 +212,9 @@ for (const [label, description] of [
   });
 }
 
-test('description accepts 2000 characters after trimming and defaults to empty text', async () => {
+test('description accepts 32767 characters after trimming and defaults to empty text', async () => {
   const api = request(createApp());
-  const boundary = 'a'.repeat(2000);
+  const boundary = 'a'.repeat(32767);
   const full = await api.post(endpoint).send({ name: 'Full', description: ` ${boundary} ` }).expect(201);
   assert.equal(full.body.description, boundary);
   for (const description of ['', ' \t\n ']) {
@@ -230,4 +231,89 @@ test('status updates cannot replace a task description', async () => {
   await api.put(`${endpoint}/${created.body.id}`)
     .send({ status: 'Completed', description: 'Replace this' }).expect(400);
   assert.deepEqual((await api.get(endpoint).expect(200)).body, [created.body]);
+});
+
+
+test('rich descriptions retain allowed formatting and normalize browser editor tags', async () => {
+  const api = request(createApp());
+  const html = '<div>Read <b>carefully</b> <i>today</i><br><u>underlined</u><strike>old</strike></div><ul><li>One</li></ul><ol><li>Two</li></ol>';
+  const expected = '<p>Read <strong>carefully</strong> <em>today</em><br /><u>underlined</u><s>old</s></p><ul><li>One</li></ul><ol><li>Two</li></ol>';
+  const created = await api.post(endpoint).send({ name: 'Rich task', description: 'Read carefully today', descriptionHtml: html }).expect(201);
+  assert.equal(created.body.descriptionHtml, expected);
+  assert.equal(created.body.description, 'Read carefully today');
+  assert.deepEqual((await api.get('/tasks').expect(200)).body, [created.body]);
+  const updated = await api.put(`${endpoint}/${created.body.id}`).send({ status: 'Completed' }).expect(200);
+  assert.deepEqual(updated.body, { ...created.body, status: 'Completed' });
+});
+
+test('rich descriptions remove scripts, styles, event attributes, links, and embedded resources', async () => {
+  const api = request(createApp());
+  const html = '<script>alert(1)</script><style>body{display:none}</style><p onclick="alert(2)" style="color:red">Safe <strong onmouseover="evil()">bold</strong><a href="javascript:alert(3)">link text</a><img src="x" onerror="alert(4)"><iframe src="https://example.com"></iframe></p>';
+  const created = await api.post(endpoint).send({ name: 'Untrusted', descriptionHtml: html }).expect(201);
+  assert.equal(created.body.descriptionHtml, '<p>Safe <strong>bold</strong>link text</p>');
+  assert.doesNotMatch(created.body.descriptionHtml, /script|style|onclick|onmouseover|onerror|javascript:|iframe|img|href=/i);
+});
+
+for (const [label, descriptionHtml] of [
+  ['null', null], ['number', 42], ['boolean', true],
+  ['array', ['text']], ['object', { html: '<p>Invalid</p>' }],
+  ['over raw HTML limit', 'a'.repeat(262145)],
+]) {
+  test(`invalid rich description (${label}) does not create a task`, async () => {
+    const api = request(createApp());
+    await api.post(endpoint).send({ name: 'Task', descriptionHtml }).expect(400);
+    assert.deepEqual((await api.get(endpoint).expect(200)).body, []);
+  });
+}
+
+test('rich description accepts the raw length boundary and sanitizes malformed markup', async () => {
+  const api = request(createApp());
+  const visibleText = 'a'.repeat(32767);
+  const markup = `<p>${visibleText}</p>`;
+  const boundary = markup.padEnd(262144, ' ');
+  const created = await api.post(endpoint).send({ name: 'Boundary', descriptionHtml: boundary }).expect(201);
+  assert.equal(created.body.descriptionHtml, markup);
+  const malformed = await api.post(endpoint).send({ name: 'Malformed', descriptionHtml: '<p><strong>safe<script>bad()</script>' }).expect(201);
+  assert.equal(malformed.body.descriptionHtml, '<p><strong>safe</strong></p>');
+});
+
+test('status updates cannot replace stored rich descriptions', async () => {
+  const api = request(createApp());
+  const created = await api.post(endpoint).send({ name: 'Task', descriptionHtml: '<p>Keep <strong>this</strong></p>' }).expect(201);
+  await api.put(`${endpoint}/${created.body.id}`).send({ status: 'Completed', descriptionHtml: '<p>Replacement</p>' }).expect(400);
+  assert.deepEqual((await api.get(endpoint).expect(200)).body, [created.body]);
+});
+
+
+test('rich text cannot bypass the visible description limit using a shorter plain description', async () => {
+  const api = request(createApp());
+  const response = await api.post(endpoint).send({
+    name: 'Too much text', description: 'Short', descriptionHtml: `<p>${'a'.repeat(32768)}</p>`,
+  }).expect(400);
+  assert.equal(response.body.error, 'Description is too long. Please shorten it.');
+  assert.deepEqual((await api.get(endpoint).expect(200)).body, []);
+});
+
+test('rich description length counts decoded entities rather than markup bytes', async () => {
+  const api = request(createApp());
+  const accepted = await api.post(endpoint).send({
+    name: 'Entities', descriptionHtml: `<p>${'&amp;'.repeat(32767)}</p>`,
+  }).expect(201);
+  assert.equal(accepted.body.descriptionHtml, `<p>${'&amp;'.repeat(32767)}</p>`);
+  const rejected = await api.post(endpoint).send({
+    name: 'Too many entities', descriptionHtml: `<p>${'&amp;'.repeat(32768)}</p>`,
+  }).expect(400);
+  assert.equal(rejected.body.error, 'Description is too long. Please shorten it.');
+});
+
+test('description length errors contain no numeric limits', async () => {
+  const api = request(createApp());
+  for (const payload of [
+    { description: 'a'.repeat(32768) },
+    { descriptionHtml: 'a'.repeat(262145) },
+  ]) {
+    const response = await api.post(endpoint).send({ name: 'Long', ...payload }).expect(400);
+    assert.equal(response.body.error, 'Description is too long. Please shorten it.');
+    assert.doesNotMatch(response.body.error, /\d/);
+  }
 });
