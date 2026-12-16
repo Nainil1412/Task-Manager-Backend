@@ -64,6 +64,7 @@ Both `/tasks` and `/api/tasks` expose the same collection. Send `Content-Type: a
 | GET | `/tasks` | None | `200`, full array without query parameters; paginated summaries with query parameters |
 | GET | `/tasks/:id` | None | `200`, full task or `404` if missing |
 | POST | `/tasks` | `{"name":"Review submission","description":"Check all required features","status":"Pending"}` | `201`, created task |
+| PATCH | `/tasks/:id` | One or more editable task fields | `200`, updated full task |
 | PUT | `/tasks/:id` | `{"status":"Completed"}` | `200`, updated task |
 | DELETE | `/tasks/:id` | None | `204`, empty body |
 
@@ -91,11 +92,17 @@ Task shape for detail and mutation responses:
   "name": "Review submission",
   "description": "Check all required features",
   "descriptionHtml": "<p>Check all <strong>required</strong> features</p>",
-  "status": "Pending"
+  "status": "Pending",
+  "priority": "Medium",
+  "dueDate": null
 }
 ```
 
-The `name` field is the task title and must contain 1–200 characters after trimming surrounding whitespace. The optional `description` must be a string of at most 32,767 characters after trimming; omitted or whitespace-only descriptions become an empty string. POST accepts only `name`, optional `description`, optional `descriptionHtml`, optional `status`, and optional boolean `allowDuplicate`; omitted status defaults to `Pending`. PUT accepts only `status` and preserves the title and both description fields. Clients cannot supply their own IDs or edit task titles or descriptions. The paginated API supports filtering by status.
+The `name` field is the task title and must contain 1–200 characters after trimming surrounding whitespace. The optional `description` must be a string of at most 32,767 characters after trimming; omitted or whitespace-only descriptions become an empty string. POST accepts only `name`, optional `description`, optional `descriptionHtml`, optional `status`, `priority`, `dueDate`, and optional boolean `allowDuplicate`; omitted status defaults to `Pending`. PUT accepts only `status` and preserves the title and both description fields. Clients cannot supply their own IDs. PATCH edits titles, descriptions, status, priority, and due dates; PUT remains status-only for compatibility. The paginated API supports filtering by status.
+
+`priority` accepts `Low`, `Medium`, or `High` and defaults to `Medium`. Optional `dueDate` defaults to `null`; provide a real calendar date in strict `YYYY-MM-DD` format (years 0001–9999). Past dates are allowed. Set `dueDate` to `null` or an empty string to clear it. Both fields appear in task details and paginated summaries.
+
+PATCH accepts a nonempty object containing any of `name`, `description`, `descriptionHtml`, `status`, `priority`, `dueDate`, and `allowDuplicate`. Missing fields preserve their existing values. Validation and duplicate checks complete before changes are committed; failures leave the task unchanged. ID and cursor position remain stable, and edits immediately refresh search and list previews. Rich markup is sanitized with the same rules used during creation. Duplicate detection excludes the edited task; keeping an unchanged normalized title is allowed for previously confirmed duplicates. A conflicting rename returns `409` and can be retried with `allowDuplicate: true` after confirmation.
 
 By default, duplicate titles are rejected across the complete collection, including tasks outside the current page or status filter. Matching normalizes Unicode with NFKC, trims and collapses whitespace, and ignores case. A conflict returns `409` with `{"error":"A task with this title already exists.","code":"DUPLICATE_TITLE"}`. After explicit user confirmation, retry the original POST with `allowDuplicate: true` to create a separate task. This boolean defaults to false and is never stored on the task.
 
@@ -149,3 +156,9 @@ src/
 tests/api.test.js                Integration and security regression tests
 .github/workflows/ci.yml         Node.js CI checks
 ```
+
+## Vercel demo deployment
+
+This repository includes `api/index.js`, which exports the Express app as a Vercel Node.js function without starting a listening server. `vercel.json` rewrites requests to that handler, preserving the `/tasks` and `/api/tasks` API paths. Deploy this backend repository as its own project; the frontend can proxy `/api` requests to the deployed backend URL to keep browser requests on one origin. No deployment credentials are stored in this repository.
+
+This hosted version remains an ephemeral practical-test demo. In-memory tasks and rate-limit counters belong to individual function instances. Cold starts, redeployments, and scaling can reset or split that state; task data is not guaranteed to persist or be shared across instances. Durable multiuser production use requires shared storage, authentication, and deployment-specific controls. The no-database requirement remains unchanged.

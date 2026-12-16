@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { validatePagination, validateTask, validateStatus } from '../validators/taskValidation.js';
+import { validatePagination, validateTask, validateStatus, validatePatch } from '../validators/taskValidation.js';
 
 // Each app receives its own store, with stable sequence metadata for keyset pages.
 export function createTaskService() {
@@ -37,7 +37,7 @@ export function createTaskService() {
     const visible = page.slice(0, limit);
     return {
       tasks: visible.map((task) => ({
-        id: task.id, name: task.name, status: task.status,
+        id: task.id, name: task.name, status: task.status, priority: task.priority, dueDate: task.dueDate,
         description: previews.get(task.id),
         hasDescription: Boolean(task.description || task.descriptionHtml),
       })),
@@ -58,8 +58,27 @@ export function createTaskService() {
     const task = { id: randomUUID(), ...fields };
     tasks.push(task);
     sequences.set(task.id, nextSequence++);
+    refreshMetadata(task, richText);
+    return task;
+  }
+
+  function refreshMetadata(task, richText) {
     previews.set(task.id, (task.description || richText).trim().slice(0, 220));
     searchableText.set(task.id, normalizeTitle(`${task.name} ${task.description} ${richText}`));
+  }
+
+  function update(id, body) {
+    const task = get(id);
+    const { richText, allowDuplicate, ...fields } = validatePatch(body, task);
+    if (!allowDuplicate && normalizeTitle(fields.name) !== normalizeTitle(task.name) &&
+        tasks.some((other) => other.id !== id && normalizeTitle(other.name) === normalizeTitle(fields.name))) {
+      throw Object.assign(new Error('A task with this title already exists.'), {
+        status: 409, code: 'DUPLICATE_TITLE',
+      });
+    }
+    // Commit only after every field and duplicate check passes; keep ID and cursor.
+    Object.assign(task, fields);
+    refreshMetadata(task, richText);
     return task;
   }
 
@@ -78,7 +97,7 @@ export function createTaskService() {
     tasks.splice(tasks.indexOf(task), 1);
   }
 
-  return { list, get, create, updateStatus, remove };
+  return { list, get, create, update, updateStatus, remove };
 }
 
 

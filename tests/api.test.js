@@ -535,3 +535,88 @@ test('search accepts the maximum length and drops deleted tasks from matches', a
   assert.equal(empty.total, 0);
   assert.deepEqual(empty.counts, { All: 0, Pending: 0, Completed: 0 });
 });
+
+
+test('tasks default to Medium priority and no due date, with metadata in summaries', async () => {
+  const api = request(createApp());
+  const task = (await api.post(endpoint).send({ name: 'Defaults' }).expect(201)).body;
+  assert.equal(task.priority, 'Medium');
+  assert.equal(task.dueDate, null);
+  const summary = (await api.get(endpoint).query({ limit: 15 }).expect(200)).body.tasks[0];
+  assert.equal(summary.priority, 'Medium');
+  assert.equal(summary.dueDate, null);
+});
+
+test('partial edits preserve ID, order, other fields and refresh descriptions and search metadata', async () => {
+  const api = request(createApp());
+  const first = (await api.post(endpoint).send({ name: 'Original', description: 'Old search text' }).expect(201)).body;
+  const second = (await api.post(endpoint).send({ name: 'Newest' }).expect(201)).body;
+  const edited = (await api.patch(`${endpoint}/${first.id}`).send({
+    name: 'Updated', description: 'New searchable description',
+    descriptionHtml: '<p onclick="evil()">New <strong>searchable</strong><script>evil()</script></p>',
+    priority: 'High', dueDate: '2028-02-29', status: 'Completed',
+  }).expect(200)).body;
+  assert.equal(edited.id, first.id);
+  assert.equal(edited.descriptionHtml, '<p>New <strong>searchable</strong></p>');
+  assert.equal(edited.priority, 'High');
+  assert.equal(edited.dueDate, '2028-02-29');
+  const page = (await api.get(endpoint).query({ limit: 15 }).expect(200)).body;
+  assert.deepEqual(page.tasks.map((task) => task.id), [second.id, first.id]);
+  assert.equal(page.tasks[1].description, 'New searchable description');
+  assert.equal(page.tasks[1].priority, 'High');
+  assert.equal(page.tasks[1].dueDate, '2028-02-29');
+  assert.equal((await api.get(endpoint).query({ q: 'Old search' }).expect(200)).body.total, 0);
+  assert.equal((await api.get(endpoint).query({ q: 'Updated', status: 'Completed' }).expect(200)).body.total, 1);
+  const partial = (await api.patch(`/tasks/${first.id}`).send({ dueDate: '' }).expect(200)).body;
+  assert.deepEqual(partial, { ...edited, dueDate: null });
+  await api.put(`${endpoint}/${first.id}`).send({ status: 'Pending' }).expect(200);
+  const full = (await api.get(`${endpoint}/${first.id}`).expect(200)).body;
+  assert.equal(full.priority, 'High');
+  assert.equal(full.name, 'Updated');
+});
+
+for (const payload of [
+  {}, [], null, { id: 'changed' }, { unknown: true }, { name: '' },
+  { priority: 'Urgent' }, { priority: null }, { priority: 1 },
+  { dueDate: '2027-02-29' }, { dueDate: '2024-02-30' }, { dueDate: '2024-04-31' },
+  { dueDate: '0000-01-01' }, { dueDate: '10000-01-01' }, { dueDate: '2024-1-01' },
+  { dueDate: '2024-01-01T00:00:00Z' }, { dueDate: 42 },
+  { description: 'a'.repeat(32768) }, { allowDuplicate: 'true' },
+]) {
+  test(`invalid edit is atomic: ${JSON.stringify(payload).slice(0, 65)}`, async () => {
+    const api = request(createApp());
+    const task = (await api.post(endpoint).send({ name: 'Unchanged', description: 'Preserve', priority: 'Low' }).expect(201)).body;
+    await api.patch(`${endpoint}/${task.id}`).set('Content-Type', 'application/json').send(JSON.stringify(payload)).expect(400);
+    assert.deepEqual((await api.get(`${endpoint}/${task.id}`).expect(200)).body, task);
+  });
+}
+
+test('due dates accept valid historical and leap dates, and can be cleared', async () => {
+  const api = request(createApp());
+  const task = (await api.post(endpoint).send({ name: 'Calendar', priority: 'Low', dueDate: '0001-01-01' }).expect(201)).body;
+  for (const dueDate of ['2000-02-29', '2024-02-29', '9999-12-31', null, '']) {
+    const updated = await api.patch(`${endpoint}/${task.id}`).send({ dueDate }).expect(200);
+    assert.equal(updated.body.dueDate, dueDate || null);
+  }
+  await api.post(endpoint).send({ name: 'Bad create date', dueDate: '1900-02-29' }).expect(400);
+  await api.post(endpoint).send({ name: 'Bad create priority', priority: 'high' }).expect(400);
+});
+
+test('renaming detects duplicates but unchanged confirmed duplicate titles can still be edited', async () => {
+  const api = request(createApp());
+  const first = (await api.post(endpoint).send({ name: 'Existing' }).expect(201)).body;
+  const second = (await api.post(endpoint).send({ name: 'Other' }).expect(201)).body;
+  const conflict = await api.patch(`${endpoint}/${second.id}`).send({ name: ' ＥＸＩＳＴＩＮＧ ', priority: 'High' }).expect(409);
+  assert.equal(conflict.body.code, 'DUPLICATE_TITLE');
+  assert.deepEqual((await api.get(`${endpoint}/${second.id}`).expect(200)).body, second);
+  const renamed = (await api.patch(`${endpoint}/${second.id}`).send({ name: 'EXISTING', allowDuplicate: true }).expect(200)).body;
+  assert.equal(Object.hasOwn(renamed, 'allowDuplicate'), false);
+  await api.patch(`${endpoint}/${second.id}`).send({ name: '  existing ', priority: 'High' }).expect(200);
+  await api.patch(`${endpoint}/${first.id}`).send({ description: 'Still editable' }).expect(200);
+});
+
+test('patch requires JSON and returns 404 for a missing task', async () => {
+  const api = request(createApp());
+  await api.patch(`${endpoint}/missing`).send({ name: 'Unknown' }).expect(404);
+  await api.patch(`${endpoint}/missing`).type('form').send({ name: 'Invalid' }).expect(415);
+});

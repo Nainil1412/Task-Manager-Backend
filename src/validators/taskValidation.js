@@ -2,14 +2,15 @@ import sanitizeHtml from 'sanitize-html';
 import { decodeHTML } from 'entities';
 
 const VALID_STATUSES = new Set(['Pending', 'Completed']);
+const TASK_FIELDS = ['name', 'description', 'descriptionHtml', 'status', 'allowDuplicate', 'priority', 'dueDate'];
 
 export function invalidInput(message) {
   return Object.assign(new Error(message), { status: 400 });
 }
 
 export function validateTask(body) {
-  if (!isRecord(body) || Object.keys(body).some((key) => !['name', 'description', 'descriptionHtml', 'status', 'allowDuplicate'].includes(key))) {
-    throw invalidInput('Provide only a task name, optional description, optional descriptionHtml, optional status, and optional allowDuplicate.');
+  if (!isRecord(body) || Object.keys(body).some((key) => !TASK_FIELDS.includes(key))) {
+    throw invalidInput('Provide only supported task fields.');
   }
   if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 200) {
     throw invalidInput('Task name must contain 1 to 200 characters.');
@@ -52,7 +53,27 @@ export function validateTask(body) {
     throw invalidInput('Status must be Pending or Completed.');
   }
 
-  return { name: body.name.trim(), description: description.trim(), descriptionHtml, status, richText, allowDuplicate };
+  const priority = body.priority === undefined ? 'Medium' : body.priority;
+  if (!['Low', 'Medium', 'High'].includes(priority)) {
+    throw invalidInput('Priority must be Low, Medium, or High.');
+  }
+  const dueDate = body.dueDate === undefined || body.dueDate === '' ? null : body.dueDate;
+  if (dueDate !== null && (typeof dueDate !== 'string' ||
+      !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(dueDate) ||
+      !Number.isFinite(Date.parse(`${dueDate}T00:00:00.000Z`)) ||
+      new Date(`${dueDate}T00:00:00.000Z`).toISOString().slice(0, 10) !== dueDate)) {
+    throw invalidInput('Due date must be a valid date in YYYY-MM-DD format.');
+  }
+  return { name: body.name.trim(), description: description.trim(), descriptionHtml, status, priority, dueDate, richText, allowDuplicate };
+}
+
+export function validatePatch(body, current) {
+  if (!isRecord(body) || Object.keys(body).length === 0 ||
+      Object.keys(body).some((key) => !TASK_FIELDS.includes(key))) {
+    throw invalidInput('Provide at least one supported task field.');
+  }
+  const { id: _id, ...fields } = current;
+  return validateTask({ ...fields, ...body });
 }
 
 export function validateStatus(body) {
